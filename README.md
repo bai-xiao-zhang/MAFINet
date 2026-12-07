@@ -41,7 +41,7 @@ pip install -r requirements.txt
 1. **Prepare data** in `.npz` format with keys: `eeg`, `hbo`, `hbr`, `label`, `eeg_fs`, `fnirs_fs`.  
 2. **Run training and evaluation**:
 
-The script includes K-Fold cross-validation, early stopping, adaptive LR scheduling, and metrics (Accuracy, Macro-F1, Cohen’s Kappa). Best models are saved automatically.
+The script includes K-Fold cross-validation, early stopping, adaptive LR scheduling, and metrics (Accuracy, Macro-F1). Best models are saved automatically.
 
 ---
 
@@ -51,8 +51,6 @@ The datasets used in this study are publicly available from TU Berlin. You can a
 
 - **Simultaneous EEG-NIRS Dataset**: [https://doc.ml.tu-berlin.de/simultaneous_EEG_NIRS/](https://doc.ml.tu-berlin.de/simultaneous_EEG_NIRS/)
 - **Hybrid BCI (hBCI) Dataset**: [https://doc.ml.tu-berlin.de/hBCI/](https://doc.ml.tu-berlin.de/hBCI/)
-
-Source code for our proposed MAFINet model and analysis is publicly available at: [https://github.com/xiaobai/MAFINet](https://github.com/xiaobai/MAFINet)
 
 ---
 
