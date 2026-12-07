@@ -678,7 +678,7 @@ def run_cross_subject_fb(files, epochs=300, seed=SEED, batch_size=16,
         model = MAFINet(e_ch=target_eeg_channels, f_ch=f_ch, num_classes=2).to(device)
         trainer = Trainer(model, lr=1e-3, weight_decay=1e-4, device=device)
 
-        best_val_acc, avg_train_time = trainer.fit(train_loader, val_loader, epochs)
+        best_val_acc = trainer.fit(train_loader, val_loader, epochs)
         final_result = trainer.evaluate(test_loader)
         final_results[test_name] = {
             'class_acc': final_result['class_acc'],
@@ -686,9 +686,7 @@ def run_cross_subject_fb(files, epochs=300, seed=SEED, batch_size=16,
             'class_precision': final_result['class_precision'],
             'class_recall': final_result['class_recall'],
             'loss': final_result['loss'],
-            'train_time_sec_per_epoch': avg_train_time,
             'best_val_acc': best_val_acc,
-            'inference_time_ms_per_sample': trainer.measure_inference_time(test_loader),
         }
         final_predictions[test_name] = {
             key: final_result[key] for key in
@@ -702,7 +700,7 @@ def run_cross_subject_fb(files, epochs=300, seed=SEED, batch_size=16,
 def main():
     set_seed(SEED)
 
-    input_dir = r"data/processed"
+    input_dir = r"E:\桌面\STA-Net-main\preprocessing\mami_npz\5Band-12S-MA"
 
     files = sorted(glob.glob(os.path.join(input_dir, "*.npz")))
     if len(files) == 0:
