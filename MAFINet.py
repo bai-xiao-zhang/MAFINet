@@ -1,4 +1,4 @@
-from sklearn.model_selection import KFold, LeaveOneOut
+from sklearn.model_selection import KFold, LeaveOneOut, train_test_split
 import os
 import glob
 import time
@@ -162,9 +162,7 @@ class CBR(nn.Module):
     def forward(self, x):
         return self.op(x)
 
-
 # ================= 跨模态主干 (DPSM_CNN) =================
-
 class MultiScaleDilatedCBR(nn.Module):
     def __init__(self, c_in, c_out):
         super().__init__()
@@ -208,11 +206,13 @@ class DPSM_CNN(nn.Module):
         self.avgpool = nn.AdaptiveAvgPool1d(1)
 
     def forward(self, x):
+        # Add the pooling-path outputs before sigmoid and channel modulation.
         attention = torch.sigmoid(self.max_attention(x) + self.avg_attention(x))
         x = x * attention
         x = self.layer1(x)
         x = self.layer2_ms(x)
 
+        # Figure 2: Adaptive Avg Pooling and Flatten.
         return self.avgpool(x).flatten(1)
 
 
@@ -407,6 +407,33 @@ class Trainer:
         metrics["y_pred"] = y_pred_all
         return metrics
 
+    def fit(self, train_loader, val_loader, epochs):
+        if epochs < 1:
+            raise ValueError("epochs must be at least 1")
+        best_acc = -float("inf")
+        best_state = None
+        wait = 0
+        train_times = []
+        for epoch in range(epochs):
+            start = time.time()
+            self.train_epoch(train_loader)
+            train_times.append(time.time() - start)
+            val_acc = self.evaluate(val_loader)["class_acc"]
+            self.scheduler.step(val_acc)
+            if val_acc > best_acc:
+                best_acc = val_acc
+                best_state = {key: value.detach().cpu().clone()
+                              for key, value in self.model.state_dict().items()}
+                wait = 0
+            else:
+                wait += 1
+            print(f"Epoch {epoch + 1:03d} | Val Acc: {val_acc:.4f} | Best Val Acc: {best_acc:.4f}")
+            if wait >= 20:
+                break
+
+        self.model.load_state_dict(best_state)
+        return best_acc, float(np.mean(train_times))
+
     @torch.no_grad()
     def measure_inference_time(self, dataloader, warmup=10):
         self.model.eval()
@@ -491,7 +518,6 @@ def run_one_subject_fb(npz_path, epochs=300, seed=SEED, n_splits=10, batch_size=
                        eeg_fs=200, fnirs_fs=10, win_sec=10, step_sec=0.5, max_windows=5):
     subject = os.path.basename(npz_path)
 
-    # 保留 Trial 维度读取完整 12s 试次
     eeg_5b_raw, hbo_raw, hbr_raw, labels_raw, meta = load_raw_trials_fb(
         npz_path=npz_path,
         eeg_fs=eeg_fs,
@@ -507,86 +533,46 @@ def run_one_subject_fb(npz_path, epochs=300, seed=SEED, n_splits=10, batch_size=
     print(f"[INFO] Subject: {subject} | Total Trials: {n_trials}")
     print(f"[INFO] EEG fs={meta['eeg_fs']}, fNIRS fs={meta['fnirs_fs']}")
 
-    # 按完整 Trial 索引进行 10-fold 分折
     kf = KFold(n_splits=n_splits, shuffle=True, random_state=seed)
     fold_results = {}
     prediction_results = {}
 
-    for fold, (train_trial_idx, test_trial_idx) in enumerate(kf.split(np.arange(n_trials)), start=1):
-        # 训练集与测试集在各自分区内部独立滑窗
-        ew_tr, ow_tr, rw_tr, n_wins_tr = sliding_windows_dual(
-            eeg_5b_raw[train_trial_idx], hbo_raw[train_trial_idx], hbr_raw[train_trial_idx],
+    def make_dataset(trial_indices):
+        ew, ow, rw, n_wins = sliding_windows_dual(
+            eeg_5b_raw[trial_indices], hbo_raw[trial_indices], hbr_raw[trial_indices],
             eeg_fs=meta["eeg_fs"], fnirs_fs=meta["fnirs_fs"],
-            win_sec=win_sec, step_sec=step_sec, max_windows=max_windows
+            win_sec=win_sec, step_sec=step_sec, max_windows=max_windows,
         )
-        ew_te, ow_te, rw_te, n_wins_te = sliding_windows_dual(
-            eeg_5b_raw[test_trial_idx], hbo_raw[test_trial_idx], hbr_raw[test_trial_idx],
-            eeg_fs=meta["eeg_fs"], fnirs_fs=meta["fnirs_fs"],
-            win_sec=win_sec, step_sec=step_sec, max_windows=max_windows
+        if n_wins <= 0:
+            raise ValueError("No valid sliding windows were generated in this partition.")
+        return MAFINetDataset(
+            ew.reshape(-1, *ew.shape[2:]), ow.reshape(-1, *ow.shape[2:]),
+            rw.reshape(-1, *rw.shape[2:]), np.repeat(labels_raw[trial_indices], n_wins),
+            target_eeg_channels=target_eeg_channels,
         )
 
-        if n_wins_tr <= 0 or n_wins_te <= 0:
-            raise ValueError("No valid sliding windows were generated within train/test partition.")
-
-        # 4. 各自展平为独立样本
-        x_e_train = ew_tr.reshape(-1, *ew_tr.shape[2:])
-        x_o_train = ow_tr.reshape(-1, *ow_tr.shape[2:])
-        x_r_train = rw_tr.reshape(-1, *rw_tr.shape[2:])
-        y_train = np.repeat(labels_raw[train_trial_idx], n_wins_tr)
-
-        x_e_test = ew_te.reshape(-1, *ew_te.shape[2:])
-        x_o_test = ow_te.reshape(-1, *ow_te.shape[2:])
-        x_r_test = rw_te.reshape(-1, *rw_te.shape[2:])
-        y_test = np.repeat(labels_raw[test_trial_idx], n_wins_te)
-
-        train_dataset = MAFINetDataset(x_e_train, x_o_train, x_r_train, y_train, target_eeg_channels=target_eeg_channels)
-        test_dataset = MAFINetDataset(x_e_test, x_o_test, x_r_test, y_test, target_eeg_channels=target_eeg_channels)
-
-        train_loader = DataLoader(train_dataset, batch_size=batch_size, shuffle=True, num_workers=0, pin_memory=True)
-        test_loader  = DataLoader(test_dataset,  batch_size=batch_size, shuffle=False, num_workers=0, pin_memory=True)
+    for fold, (outer_train_idx, test_trial_idx) in enumerate(kf.split(np.arange(n_trials)), start=1):
+        train_trial_idx, val_trial_idx = train_test_split(
+            outer_train_idx, test_size=0.2, random_state=seed + fold,
+            stratify=labels_raw[outer_train_idx],
+        )
+        train_loader = DataLoader(make_dataset(train_trial_idx), batch_size=batch_size,
+                                  shuffle=True, num_workers=0, pin_memory=True)
+        val_loader = DataLoader(make_dataset(val_trial_idx), batch_size=batch_size,
+                                shuffle=False, num_workers=0, pin_memory=True)
+        test_loader = DataLoader(make_dataset(test_trial_idx), batch_size=batch_size,
+                                 shuffle=False, num_workers=0, pin_memory=True)
 
         model = MAFINet(e_ch=target_eeg_channels, f_ch=f_ch, num_classes=2).to(device)
         trainer = Trainer(model, lr=1e-3, weight_decay=1e-4, device=device)
 
-        epoch_train_times = []
-        best_acc = 0.0
-        best_state_dict = None
-        patience = 20
-        wait = 0
-
-        for epoch in range(epochs):
-            epoch_start = time.time()
-            _ = trainer.train_epoch(train_loader)
-            epoch_time = time.time() - epoch_start
-            epoch_train_times.append(epoch_time)
-
-            eval_start = time.time()
-            eval_result = trainer.evaluate(test_loader)
-            eval_time = time.time() - eval_start
-
-            trainer.scheduler.step(eval_result["class_acc"])
-
-            print(f"Epoch {epoch + 1:03d} | Train: {epoch_time:.2f}s | Infer: {eval_time:.2f}s | Acc: {eval_result['class_acc']:.4f} | Best: {best_acc:.4f}")
-
-            if eval_result["class_acc"] > best_acc:
-                best_acc = eval_result["class_acc"]
-                best_state_dict = {k: v.detach().cpu().clone() for k, v in model.state_dict().items()}
-                wait = 0
-            else:
-                wait += 1
-                if wait >= patience:
-                    break
-
-        if best_state_dict is not None:
-            model.load_state_dict(best_state_dict)
-            model.to(device)
+        best_val_acc, avg_train_time = trainer.fit(train_loader, val_loader, epochs)
 
         final_result = trainer.evaluate(test_loader)
         inference_time_ms = trainer.measure_inference_time(test_loader)
-        avg_train_time = float(np.mean(epoch_train_times)) if len(epoch_train_times) > 0 else 0.0
 
         print(
-            f"Fold {fold:02d} | Best Acc: {best_acc:.4f} | Final Acc: {final_result['class_acc']:.4f} | "
+            f"Fold {fold:02d} | Best Val Acc: {best_val_acc:.4f} | Test Acc: {final_result['class_acc']:.4f} | "
             f"Infer(ms/sample): {inference_time_ms:.4f}"
         )
 
@@ -598,7 +584,7 @@ def run_one_subject_fb(npz_path, epochs=300, seed=SEED, n_splits=10, batch_size=
             'loss': final_result['loss'],
             'train_time_sec_per_epoch': avg_train_time,
             'inference_time_ms_per_sample': inference_time_ms,
-            'best_acc': best_acc,
+            'best_val_acc': best_val_acc,
         }
         fold_results[f'fold_{fold}'] = fold_dict
 
@@ -638,8 +624,8 @@ def run_cross_subject_fb(files, epochs=300, seed=SEED, batch_size=16,
             "labels": labels, "meta": meta
         })
 
-    eeg_channels = [int(d["meta"]["eeg_channels"]) for d in all_subject_data]
-    target_eeg_channels = ((max(eeg_channels) + 2) // 3) * 3
+    if len(all_subject_data) < 3:
+        raise ValueError("LOSO requires at least three participants for separate training, validation and testing.")
 
     fnirs_channels = [int(d["meta"]["fnirs_channels"]) for d in all_subject_data]
     if len(set(fnirs_channels)) != 1:
@@ -647,87 +633,68 @@ def run_cross_subject_fb(files, epochs=300, seed=SEED, batch_size=16,
     f_ch = fnirs_channels[0]
 
     print(f"[INFO] === Running Mode: LOSO (Cross-Subject) ===")
-    print(f"[INFO] Subjects: {len(all_subject_data)} | target_eeg_channels={target_eeg_channels} | f_ch={f_ch}")
+    print(f"[INFO] Subjects: {len(all_subject_data)} | f_ch={f_ch}")
 
     final_results, final_predictions = {}, {}
     loo = LeaveOneOut()
 
-    for train_idx, test_idx in loo.split(np.arange(len(all_subject_data))):
-        tr_e, tr_o, tr_r, tr_y = [], [], [], []
-        for idx in train_idx:
-            d = all_subject_data[idx]
+    def make_dataset(indices, target_eeg_channels):
+        eeg_windows, hbo_windows, hbr_windows, labels = [], [], [], []
+        for idx in indices:
+            subject = all_subject_data[idx]
+            meta = subject["meta"]
             ew, ow, rw, n_wins = sliding_windows_dual(
-                d["eeg_5b"], d["hbo"], d["hbr"],
-                eeg_fs=d["meta"]["eeg_fs"], fnirs_fs=d["meta"]["fnirs_fs"],
-                win_sec=win_sec, step_sec=step_sec, max_windows=max_windows
+                subject["eeg_5b"], subject["hbo"], subject["hbr"],
+                eeg_fs=meta["eeg_fs"], fnirs_fs=meta["fnirs_fs"],
+                win_sec=win_sec, step_sec=step_sec, max_windows=max_windows,
             )
-            tr_e.append(align_eeg_channels(ew.reshape(-1, *ew.shape[2:]), target_eeg_channels))
-            tr_o.append(ow.reshape(-1, *ow.shape[2:]))
-            tr_r.append(rw.reshape(-1, *rw.shape[2:]))
-            tr_y.append(np.repeat(d["labels"], n_wins))
-
-        test_sub = all_subject_data[test_idx[0]]
-        ew_te, ow_te, rw_te, n_wins_te = sliding_windows_dual(
-            test_sub["eeg_5b"], test_sub["hbo"], test_sub["hbr"],
-            eeg_fs=test_sub["meta"]["eeg_fs"], fnirs_fs=test_sub["meta"]["fnirs_fs"],
-            win_sec=win_sec, step_sec=step_sec, max_windows=max_windows
-        )
-        te_e = align_eeg_channels(ew_te.reshape(-1, *ew_te.shape[2:]), target_eeg_channels)
-        te_o = ow_te.reshape(-1, *ow_te.shape[2:])
-        te_r = rw_te.reshape(-1, *rw_te.shape[2:])
-        te_y = np.repeat(test_sub["labels"], n_wins_te)
-
-        train_dataset = MAFINetDataset(
-            np.concatenate(tr_e), np.concatenate(tr_o), np.concatenate(tr_r), np.concatenate(tr_y),
-            target_eeg_channels=target_eeg_channels
-        )
-        test_dataset = MAFINetDataset(
-            te_e, te_o, te_r, te_y, target_eeg_channels=target_eeg_channels
+            if n_wins <= 0:
+                raise ValueError(f"No valid windows for {subject['name']}.")
+            eeg_windows.append(align_eeg_channels(ew.reshape(-1, *ew.shape[2:]), target_eeg_channels))
+            hbo_windows.append(ow.reshape(-1, *ow.shape[2:]))
+            hbr_windows.append(rw.reshape(-1, *rw.shape[2:]))
+            labels.append(np.repeat(subject["labels"], n_wins))
+        return MAFINetDataset(
+            np.concatenate(eeg_windows), np.concatenate(hbo_windows),
+            np.concatenate(hbr_windows), np.concatenate(labels),
+            target_eeg_channels=target_eeg_channels,
         )
 
-        train_loader = DataLoader(train_dataset, batch_size=batch_size, shuffle=True, num_workers=0, pin_memory=True)
-        test_loader = DataLoader(test_dataset, batch_size=batch_size, shuffle=False, num_workers=0, pin_memory=True)
+    for fold, (outer_train_idx, test_idx) in enumerate(loo.split(all_subject_data), start=1):
+        val_idx = np.random.default_rng(seed + fold).choice(outer_train_idx, size=1, replace=False)
+        train_idx = outer_train_idx[outer_train_idx != val_idx[0]]
+        eeg_channels = max(all_subject_data[idx]["meta"]["eeg_channels"] for idx in outer_train_idx)
+        target_eeg_channels = ((eeg_channels + 2) // 3) * 3
+        test_name = all_subject_data[test_idx[0]]["name"]
+        val_name = all_subject_data[val_idx[0]]["name"]
+        print(f"\n>>> LOSO Fold: Validation on {val_name} | Testing on {test_name}")
+        train_loader = DataLoader(make_dataset(train_idx, target_eeg_channels), batch_size=batch_size,
+                                  shuffle=True, num_workers=0, pin_memory=True)
+        val_loader = DataLoader(make_dataset(val_idx, target_eeg_channels), batch_size=batch_size,
+                                shuffle=False, num_workers=0, pin_memory=True)
+        test_loader = DataLoader(make_dataset(test_idx, target_eeg_channels), batch_size=batch_size,
+                                 shuffle=False, num_workers=0, pin_memory=True)
 
         model = MAFINet(e_ch=target_eeg_channels, f_ch=f_ch, num_classes=2).to(device)
         trainer = Trainer(model, lr=1e-3, weight_decay=1e-4, device=device)
 
-        best_acc, patience, wait, train_times = 0.0, 20, 0, []
-        print(f"\n>>> LOSO Fold: Testing on {test_sub['name']}")
-
-        for epoch in range(epochs):
-            start_t = time.time()
-            _ = trainer.train_epoch(train_loader)
-            train_times.append(time.time() - start_t)
-            ev_res = trainer.evaluate(test_loader)
-
-            print(f"Epoch {epoch + 1:03d} | Acc: {ev_res['class_acc']:.4f} | Best: {best_acc:.4f} | Time: {train_times[-1]:.2f}s")
-
-            trainer.scheduler.step(ev_res['class_acc'])
-            if ev_res['class_acc'] > best_acc:
-                best_acc, wait = ev_res['class_acc'], 0
-                final_results[test_sub['name']] = {
-                    'class_acc': ev_res['class_acc'],
-                    'class_f1': ev_res['class_f1'],
-                    'class_precision': ev_res['class_precision'],
-                    'class_recall': ev_res['class_recall'],
-                    'loss': ev_res['loss'],
-                    'train_time_sec_per_epoch': float(np.mean(train_times)),
-                    'best_acc': best_acc,
-                }
-                final_predictions[test_sub['name']] = {
-                    'y_true': ev_res['y_true'],
-                    'y_pred': ev_res['y_pred'],
-                    'class_acc': ev_res['class_acc'],
-                    'class_f1': ev_res['class_f1'],
-                    'class_precision': ev_res['class_precision'],
-                    'class_recall': ev_res['class_recall'],
-                }
-            else:
-                wait += 1
-                if wait >= patience:
-                    break
-
-        final_results[test_sub['name']]['inference_time_ms_per_sample'] = trainer.measure_inference_time(test_loader)
+        best_val_acc, avg_train_time = trainer.fit(train_loader, val_loader, epochs)
+        final_result = trainer.evaluate(test_loader)
+        final_results[test_name] = {
+            'class_acc': final_result['class_acc'],
+            'class_f1': final_result['class_f1'],
+            'class_precision': final_result['class_precision'],
+            'class_recall': final_result['class_recall'],
+            'loss': final_result['loss'],
+            'train_time_sec_per_epoch': avg_train_time,
+            'best_val_acc': best_val_acc,
+            'inference_time_ms_per_sample': trainer.measure_inference_time(test_loader),
+        }
+        final_predictions[test_name] = {
+            key: final_result[key] for key in
+            ('y_true', 'y_pred', 'class_acc', 'class_f1', 'class_precision', 'class_recall')
+        }
+        print(f"Test Acc: {final_result['class_acc']:.4f} | Best Val Acc: {best_val_acc:.4f}")
 
     return final_results, final_predictions
 
@@ -735,7 +702,7 @@ def run_cross_subject_fb(files, epochs=300, seed=SEED, batch_size=16,
 def main():
     set_seed(SEED)
 
-    input_dir = "data/processed"  # 请根据实际情况修改为包含 npz 文件的目录
+    input_dir = r"data/processed"
 
     files = sorted(glob.glob(os.path.join(input_dir, "*.npz")))
     if len(files) == 0:
