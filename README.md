@@ -6,7 +6,7 @@ Unlike conventional static fusion strategies, MAFINet introduces an adaptive lea
 
 1) **Dual-pooling synergistic multi-scale convolution (DPSM-CNN) module**: Introduces synergistic dual-pooling attention to modulate spatial dependencies of EEG frequency bands and fNIRS components inputs. This design strengthens the complementarity between local and global features and enhances the model's capability to capture complex multi-scale temporal dynamics through parallel standard and dilated convolutions.
 2) **Attention-guided cross-feature fusion (ACFF) module**: Adaptively weights each feature branch by utilizing multi-head self-attention and a dynamic independent weight allocation mechanism. This mitigates modality dominance and feature suppression effects during the early fusion process, ensuring that complementary multi-source information is efficiently and equitably integrated.
-3) **Adaptive deep supervision strategy**: Mitigates optimization imbalances across heterogeneous feature hierarchies. Leveraging homoscedastic task uncertainty, this strategy dynamically weights the losses from 8 classification heads, preventing any single feature level from dominating gradient updates.
+3) **Adaptive deep supervision strategy**: Mitigates optimization imbalances across heterogeneous feature hierarchies by assigning bounded, learnable weights to the seven auxiliary classification losses. The main classification loss retains a fixed weight of 1, while the auxiliary weights adapt during training.
 
 ---
 
