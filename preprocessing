@@ -1,0 +1,175 @@
+import scipy.io as io
+import numpy as np
+import os
+import mne
+import matplotlib.pyplot as plt
+from tqdm import tqdm
+
+
+def step_1_mat_to_npz(root_path):
+    print("\n===== Step 1: Converting MAT to NPZ =====")
+    mat_root_path = root_path
+    eeg_folder = os.path.join(mat_root_path, 'EEG_01-26_MATLAB')
+    fnirs_folder = os.path.join(mat_root_path, 'NIRS_01-26_MATLAB')
+    save_dir = os.path.join(mat_root_path, 'mat2array')
+    os.makedirs(save_dir, exist_ok=True)
+
+    if not os.path.isdir(eeg_folder) or not os.path.isdir(fnirs_folder):
+        print(f"Error: Source MAT folders not found. Please check paths: '{eeg_folder}' and '{fnirs_folder}'.")
+        return
+
+    subject_list = [d.split('-')[0] for d in os.listdir(eeg_folder) if os.path.isdir(os.path.join(eeg_folder, d))]
+    subject_list = sorted(list(set(subject_list)))
+    print(f"Found {len(subject_list)} subjects.")
+
+    for name in tqdm(subject_list, desc="Converting"):
+        try:
+            eeg_data_path = os.path.join(eeg_folder, f'{name}-EEG', 'cnt_wg.mat')
+            eeg_mrk_path = os.path.join(eeg_folder, f'{name}-EEG', 'mrk_wg.mat')
+            fnirs_data_path = os.path.join(fnirs_folder, f'{name}-NIRS', 'cnt_wg.mat')
+            fnirs_mrk_path = os.path.join(fnirs_folder, f'{name}-NIRS', 'mrk_wg.mat')
+
+            eeg_data = io.loadmat(eeg_data_path)
+            eeg_mrk_data = io.loadmat(eeg_mrk_path)
+            fnirs_data = io.loadmat(fnirs_data_path)
+            fnirs_mrk_data = io.loadmat(fnirs_mrk_path)
+
+            eeg = eeg_data['cnt_wg'][0, 0][3].T
+            eeg_time = eeg_mrk_data['mrk_wg'][0, 0][0]
+            hbo = fnirs_data['cnt_wg']['oxy'][0, 0][0, 0][5].T
+            hbr = fnirs_data['cnt_wg']['deoxy'][0, 0][0, 0][5].T
+            fnirs_time = fnirs_mrk_data['mrk_wg'][0, 0][0]
+            label = eeg_mrk_data['mrk_wg'][0, 0][1]
+
+            save_dict = {
+                'eeg': eeg, 'eeg_time': eeg_time,
+                'hbo': hbo, 'hbr': hbr,
+                'fnirs_time': fnirs_time, 'label': label
+            }
+            np.savez(os.path.join(save_dir, name), **save_dict)
+        except Exception as e:
+            tqdm.write(f"\nError processing {name}: {e}")  
+
+
+def step_2_preprocess_continuous(root_path):
+    print("\n===== Step 2: Preprocessing Continuous Signals =====")
+    input_dir = os.path.join(root_path, 'mat2array')
+    save_dir = os.path.join(root_path, 'preprocessed')
+    os.makedirs(save_dir, exist_ok=True)
+
+    subject_list = [f.split('.')[0] for f in os.listdir(input_dir) if f.endswith('.npz')]
+
+    eeg_chn_names = ['Fp1', 'AFF5h', 'AFz', 'F1', 'FC5', 'FC1', 'T7', 'C3', 'Cz', 'CP5', 'CP1', 'P7', 'P3', 'Pz', 'POz',
+                     'O1', 'Fp2',
+                     'AFF6h', 'F2', 'FC2', 'FC6', 'C4', 'T8', 'CP2', 'CP6', 'P4', 'P8', 'O2']
+    eeg_info = mne.create_info(ch_names=eeg_chn_names, sfreq=200, ch_types='eeg', verbose=False)
+    eeg_info.set_montage('standard_1005', on_missing='ignore')
+
+    for subject_no in tqdm(subject_list, desc="Preprocessing"):
+        with np.load(os.path.join(input_dir, f'{subject_no}.npz')) as data:
+            eeg, eeg_time, hbo, hbr, fnirs_time, label = data['eeg'], data['eeg_time'], data['hbo'], data['hbr'], data[
+                'fnirs_time'], data['label']
+
+        raw_eeg = mne.io.RawArray(data=eeg[:-2, :], info=eeg_info, verbose=False)
+        raw_eeg.notch_filter(np.arange(50, 100, 50), verbose=False)
+        raw_eeg.filter(0.5, 50., method='iir', iir_params=dict(order=6, ftype='butter'), verbose=False)
+        raw_eeg.set_eeg_reference(ref_channels="average", projection=True, verbose=False)
+        raw_eeg.apply_proj(verbose=False)
+        raw_eeg.load_data(verbose=False)
+
+        filt_ica_raw = raw_eeg.copy().filter(l_freq=1., h_freq=None, verbose=False)
+        ica = mne.preprocessing.ICA(n_components=20, random_state=42)
+        ica.fit(filt_ica_raw)
+
+        tqdm.write(f"\nVisualizing ICA for {subject_no}. Please check the plot and enter components to exclude.")
+        ica.plot_sources(raw_eeg, title=f'ICA Sources for {subject_no}')
+        plt.show()
+
+        input_str = input(f'Enter components to exclude for {subject_no} (e.g., "0 1 5"): ')
+        try:
+            exclude_list = [int(i) for i in input_str.split()]
+            ica.exclude = exclude_list
+            tqdm.write(f"Excluding components: {ica.exclude}")
+            raw_icaed = ica.apply(raw_eeg.copy(), verbose=False)
+            eeg_processed = raw_icaed.get_data()
+        except ValueError:
+            tqdm.write("Invalid input. No components excluded.")
+            eeg_processed = raw_eeg.get_data()
+
+        hbo_processed = mne.filter.filter_data(
+            np.asarray(hbo, dtype=np.float64),
+            sfreq=10, l_freq=0.01, h_freq=0.1, method='iir',
+            iir_params=dict(order=6, ftype='butter'), phase='zero', verbose=False,
+        )
+        hbr_processed = mne.filter.filter_data(
+            np.asarray(hbr, dtype=np.float64),
+            sfreq=10, l_freq=0.01, h_freq=0.1, method='iir',
+            iir_params=dict(order=6, ftype='butter'), phase='zero', verbose=False,
+        )
+
+        save_dict = {'eeg': eeg_processed, 'eeg_time': eeg_time, 'hbo': hbo_processed, 'hbr': hbr_processed,
+                     'fnirs_time': fnirs_time, 'label': label}
+        np.savez(os.path.join(save_dir, subject_no), **save_dict)
+
+
+def step_3_epoching(root_path):
+    print("\n===== Step 3: Epoching and Baseline Correction =====")
+    input_dir = os.path.join(root_path, 'preprocessed')
+    save_dir = os.path.join(root_path, 'epoch')
+    os.makedirs(save_dir, exist_ok=True)
+
+    task_period = 10;
+    eeg_sample_rate = 200;
+    eeg_pre_onset = 5;
+    eeg_post_onset = task_period
+    fnirs_sample_rate = 10;
+    fnirs_pre_onset = 5;
+    fnirs_post_onset = task_period + 12
+
+    fnirs_chn_names = ['AF7', 'AFF5', 'AFp7', 'AF5h', 'AFp3', 'AFF3h', 'AF1', 'AFFz', 'AFpz', 'AF2', 'AFp4', 'FCC3',
+                       'C3h', 'C5h', 'CCP3', 'CPP3', 'P3h', 'P5h', 'PPO3', 'AFF4h', 'AF6h', 'AFF6', 'AFp8', 'AF8',
+                       'FCC4', 'C6h', 'C4h', 'CCP4', 'CPP4', 'P6h', 'P4h', 'PPO4', 'PPOz', 'PO1', 'PO2', 'POOz']
+    fnirs_info_for_bc = mne.create_info(ch_names=fnirs_chn_names, sfreq=10, ch_types='eeg', verbose=False)
+    fnirs_info_for_bc.set_montage('standard_1005', on_missing='ignore')
+
+    subject_list = [f.split('.')[0] for f in os.listdir(input_dir) if f.endswith('.npz')]
+    for subject in tqdm(subject_list, desc="Epoching"):
+        with np.load(os.path.join(input_dir, f'{subject}.npz')) as data:
+            eeg, eeg_time, hbo, hbr, fnirs_time, label = data['eeg'], data['eeg_time'], data['hbo'], data['hbr'], data[
+                'fnirs_time'], data['label']
+
+        n_trials = eeg_time.shape[1]
+        eeg_epoch_len = int((eeg_pre_onset + eeg_post_onset) * eeg_sample_rate)
+        fnirs_epoch_len = int((fnirs_pre_onset + fnirs_post_onset) * fnirs_sample_rate)
+        eeg_epoch = np.zeros((n_trials, eeg.shape[0], eeg_epoch_len))
+        hbo_epoch = np.zeros((n_trials, hbo.shape[0], fnirs_epoch_len))
+        hbr_epoch = np.zeros((n_trials, hbr.shape[0], fnirs_epoch_len))
+
+        for t in range(n_trials):
+            eeg_start_idx = int((eeg_time[0, t] / 1000. - eeg_pre_onset) * eeg_sample_rate)
+            eeg_epoch[t,] = eeg[:, eeg_start_idx: eeg_start_idx + eeg_epoch_len]
+
+            fnirs_start_idx = int((fnirs_time[0, t] / 1000. - fnirs_pre_onset) * fnirs_sample_rate)
+            hbo_epoch[t,] = hbo[:, fnirs_start_idx: fnirs_start_idx + fnirs_epoch_len]
+            hbr_epoch[t,] = hbr[:, fnirs_start_idx: fnirs_start_idx + fnirs_epoch_len]
+
+        hbo_epochs_mne = mne.EpochsArray(hbo_epoch, fnirs_info_for_bc, tmin=-fnirs_pre_onset, verbose=False)
+        hbr_epochs_mne = mne.EpochsArray(hbr_epoch, fnirs_info_for_bc, tmin=-fnirs_pre_onset, verbose=False)
+        hbo_epochs_mne.apply_baseline(baseline=(-5., -2.), verbose=False)
+        hbr_epochs_mne.apply_baseline(baseline=(-5., -2.), verbose=False)
+        hbo_epoch_bc = hbo_epochs_mne.get_data(copy=True)
+        hbr_epoch_bc = hbr_epochs_mne.get_data(copy=True)
+
+        save_dict = {'eeg': eeg_epoch, 'hbo': hbo_epoch_bc, 'hbr': hbr_epoch_bc, 'label': label}
+        np.savez(os.path.join(save_dir, subject), **save_dict)
+
+
+if __name__ == '__main__':
+    DATASET_ROOT_PATH = r'D:\new_dataset'
+
+    mne.set_log_level('WARNING')
+    step_1_mat_to_npz(DATASET_ROOT_PATH)
+    step_2_preprocess_continuous(DATASET_ROOT_PATH)
+    step_3_epoching(DATASET_ROOT_PATH)
+
+    print(f"Epoch files saved to: {os.path.join(DATASET_ROOT_PATH, 'epoch')}")
